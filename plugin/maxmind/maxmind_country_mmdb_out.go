@@ -2,8 +2,8 @@ package maxmind
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,7 +12,8 @@ import (
 	"github.com/Loyalsoldier/geoip/lib"
 	"github.com/maxmind/mmdbwriter"
 	"github.com/maxmind/mmdbwriter/mmdbtype"
-	"github.com/oschwald/geoip2-golang"
+	"github.com/oschwald/geoip2-golang/v2"
+	"go4.org/netipx"
 )
 
 const (
@@ -22,14 +23,14 @@ const (
 
 func init() {
 	lib.RegisterOutputConfigCreator(TypeGeoLite2CountryMMDBOut, func(action lib.Action, data json.RawMessage) (lib.OutputConverter, error) {
-		return newGeoLite2CountryMMDBOut(TypeGeoLite2CountryMMDBOut, DescGeoLite2CountryMMDBOut, action, data)
+		return NewGeoLite2CountryMMDBOutFromBytes(action, data)
 	})
-	lib.RegisterOutputConverter(TypeGeoLite2CountryMMDBOut, &GeoLite2CountryMMDBOut{
+	lib.RegisterOutputConverter(TypeGeoLite2CountryMMDBOut, &geolite2_country_mmdb_out{
 		Description: DescGeoLite2CountryMMDBOut,
 	})
 }
 
-type GeoLite2CountryMMDBOut struct {
+type geolite2_country_mmdb_out struct {
 	Type        string
 	Action      lib.Action
 	Description string
@@ -43,31 +44,42 @@ type GeoLite2CountryMMDBOut struct {
 	SourceMMDBURI string
 }
 
-func (g *GeoLite2CountryMMDBOut) GetType() string {
+func NewGeoLite2CountryMMDBOut(action lib.Action, opts ...lib.OutputOption) (lib.OutputConverter, error) {
+	return newGeoLite2CountryMMDBOut(TypeGeoLite2CountryMMDBOut, DescGeoLite2CountryMMDBOut, action, opts...)
+}
+
+func NewGeoLite2CountryMMDBOutFromBytes(action lib.Action, data []byte) (lib.OutputConverter, error) {
+	return newGeoLite2CountryMMDBOutFromBytes(TypeGeoLite2CountryMMDBOut, DescGeoLite2CountryMMDBOut, action, data)
+}
+
+func (g *geolite2_country_mmdb_out) GetType() string {
 	return g.Type
 }
 
-func (g *GeoLite2CountryMMDBOut) GetAction() lib.Action {
+func (g *geolite2_country_mmdb_out) GetAction() lib.Action {
 	return g.Action
 }
 
-func (g *GeoLite2CountryMMDBOut) GetDescription() string {
+func (g *geolite2_country_mmdb_out) GetDescription() string {
 	return g.Description
 }
 
-func (g *GeoLite2CountryMMDBOut) Output(container lib.Container) error {
+func (g *geolite2_country_mmdb_out) Output(container lib.Container) error {
 	dbName := ""
 	dbDesc := ""
-	recordSize := 28
+	dbLanguages := []string{"en"}
+	recordSize := 24
 
 	switch g.Type {
 	case TypeGeoLite2CountryMMDBOut:
 		dbName = "GeoLite2-Country"
 		dbDesc = "Customized GeoLite2 Country database"
+		dbLanguages = []string{"de", "en", "es", "fr", "ja", "pt-BR", "ru", "zh-CN"}
 
 	case TypeDBIPCountryMMDBOut:
 		dbName = "DBIP-Country-Lite"
 		dbDesc = "Customized DB-IP Country Lite database"
+		dbLanguages = []string{"de", "en", "es", "fr", "ja", "pt-BR", "ru", "zh-CN", "fa", "ko"}
 
 	case TypeIPInfoCountryMMDBOut:
 		dbName = "IPInfo-Lite"
@@ -79,18 +91,19 @@ func (g *GeoLite2CountryMMDBOut) Output(container lib.Container) error {
 		mmdbwriter.Options{
 			DatabaseType:            dbName,
 			Description:             map[string]string{"en": dbDesc},
+			Languages:               dbLanguages,
 			RecordSize:              recordSize,
 			IncludeReservedNetworks: true,
 		},
 	)
 	if err != nil {
-		return err
+		return fmt.Errorf("❌ [type %s | action %s] %w", g.Type, g.Action, err)
 	}
 
 	// Get extra info
 	extraInfo, err := g.GetExtraInfo()
 	if err != nil {
-		return err
+		return fmt.Errorf("❌ [type %s | action %s] %w", g.Type, g.Action, err)
 	}
 
 	updated := false
@@ -102,20 +115,22 @@ func (g *GeoLite2CountryMMDBOut) Output(container lib.Container) error {
 		}
 
 		if err := g.marshalData(writer, entry, extraInfo); err != nil {
-			return err
+			return fmt.Errorf("❌ [type %s | action %s] %w", g.Type, g.Action, err)
 		}
 
 		updated = true
 	}
 
 	if updated {
-		return g.writeFile(g.OutputName, writer)
+		if err := g.writeFile(g.OutputName, writer); err != nil {
+			return fmt.Errorf("❌ [type %s | action %s] %w", g.Type, g.Action, err)
+		}
 	}
 
 	return nil
 }
 
-func (g *GeoLite2CountryMMDBOut) filterAndSortList(container lib.Container) []string {
+func (g *geolite2_country_mmdb_out) filterAndSortList(container lib.Container) []string {
 	/*
 		Note: The IPs and/or CIDRs of the latter list will overwrite those of the former one
 		when duplicated data found due to MaxMind mmdb file format constraint.
@@ -133,14 +148,22 @@ func (g *GeoLite2CountryMMDBOut) filterAndSortList(container lib.Container) []st
 		}
 	}
 
+	hasWantedList := false
 	wantList := make([]string, 0, len(g.Want))
 	for _, want := range g.Want {
-		if want = strings.ToUpper(strings.TrimSpace(want)); want != "" && !excludeMap[want] {
-			wantList = append(wantList, want)
+		if want = strings.ToUpper(strings.TrimSpace(want)); want != "" {
+			hasWantedList = true
+			if !excludeMap[want] {
+				wantList = append(wantList, want)
+			}
 		}
 	}
 
-	if len(wantList) > 0 {
+	if hasWantedList {
+		if len(wantList) == 0 {
+			return []string{}
+		}
+
 		return wantList
 	}
 
@@ -153,7 +176,7 @@ func (g *GeoLite2CountryMMDBOut) filterAndSortList(container lib.Container) []st
 		}
 	}
 
-	list := make([]string, 0, 300)
+	list := make([]string, 0, container.Len())
 	for entry := range container.Loop() {
 		name := entry.GetName()
 		if excludeMap[name] || overwriteMap[name] {
@@ -171,17 +194,8 @@ func (g *GeoLite2CountryMMDBOut) filterAndSortList(container lib.Container) []st
 	return list
 }
 
-func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib.Entry, extraInfo map[string]any) error {
-	var entryCidr []string
-	var err error
-	switch g.OnlyIPType {
-	case lib.IPv4:
-		entryCidr, err = entry.MarshalText(lib.IgnoreIPv6)
-	case lib.IPv6:
-		entryCidr, err = entry.MarshalText(lib.IgnoreIPv4)
-	default:
-		entryCidr, err = entry.MarshalText()
-	}
+func (g *geolite2_country_mmdb_out) marshalData(writer *mmdbwriter.Tree, entry *lib.Entry, extraInfo map[string]any) error {
+	entryCidr, err := entry.MarshalPrefix(lib.GetIgnoreIPType(g.OnlyIPType))
 	if err != nil {
 		return err
 	}
@@ -222,28 +236,28 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 				record = mmdbtype.Map{
 					"continent": mmdbtype.Map{
 						"names": mmdbtype.Map{
-							"de":    mmdbtype.String(info.Continent.Names["de"]),
-							"en":    mmdbtype.String(info.Continent.Names["en"]),
-							"es":    mmdbtype.String(info.Continent.Names["es"]),
-							"fr":    mmdbtype.String(info.Continent.Names["fr"]),
-							"ja":    mmdbtype.String(info.Continent.Names["ja"]),
-							"pt-BR": mmdbtype.String(info.Continent.Names["pt-BR"]),
-							"ru":    mmdbtype.String(info.Continent.Names["ru"]),
-							"zh-CN": mmdbtype.String(info.Continent.Names["zh-CN"]),
+							"de":    mmdbtype.String(info.Continent.Names.German),
+							"en":    mmdbtype.String(info.Continent.Names.English),
+							"es":    mmdbtype.String(info.Continent.Names.Spanish),
+							"fr":    mmdbtype.String(info.Continent.Names.French),
+							"ja":    mmdbtype.String(info.Continent.Names.Japanese),
+							"pt-BR": mmdbtype.String(info.Continent.Names.BrazilianPortuguese),
+							"ru":    mmdbtype.String(info.Continent.Names.Russian),
+							"zh-CN": mmdbtype.String(info.Continent.Names.SimplifiedChinese),
 						},
 						"code":       mmdbtype.String(info.Continent.Code),
 						"geoname_id": mmdbtype.Uint32(info.Continent.GeoNameID),
 					},
 					"country": mmdbtype.Map{
 						"names": mmdbtype.Map{
-							"de":    mmdbtype.String(info.Country.Names["de"]),
-							"en":    mmdbtype.String(info.Country.Names["en"]),
-							"es":    mmdbtype.String(info.Country.Names["es"]),
-							"fr":    mmdbtype.String(info.Country.Names["fr"]),
-							"ja":    mmdbtype.String(info.Country.Names["ja"]),
-							"pt-BR": mmdbtype.String(info.Country.Names["pt-BR"]),
-							"ru":    mmdbtype.String(info.Country.Names["ru"]),
-							"zh-CN": mmdbtype.String(info.Country.Names["zh-CN"]),
+							"de":    mmdbtype.String(info.Country.Names.German),
+							"en":    mmdbtype.String(info.Country.Names.English),
+							"es":    mmdbtype.String(info.Country.Names.Spanish),
+							"fr":    mmdbtype.String(info.Country.Names.French),
+							"ja":    mmdbtype.String(info.Country.Names.Japanese),
+							"pt-BR": mmdbtype.String(info.Country.Names.BrazilianPortuguese),
+							"ru":    mmdbtype.String(info.Country.Names.Russian),
+							"zh-CN": mmdbtype.String(info.Country.Names.SimplifiedChinese),
 						},
 						"iso_code":             mmdbtype.String(entry.GetName()),
 						"geoname_id":           mmdbtype.Uint32(info.Country.GeoNameID),
@@ -254,14 +268,14 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 				record = mmdbtype.Map{
 					"country": mmdbtype.Map{
 						"names": mmdbtype.Map{
-							"de":    mmdbtype.String(info.Country.Names["de"]),
-							"en":    mmdbtype.String(info.Country.Names["en"]),
-							"es":    mmdbtype.String(info.Country.Names["es"]),
-							"fr":    mmdbtype.String(info.Country.Names["fr"]),
-							"ja":    mmdbtype.String(info.Country.Names["ja"]),
-							"pt-BR": mmdbtype.String(info.Country.Names["pt-BR"]),
-							"ru":    mmdbtype.String(info.Country.Names["ru"]),
-							"zh-CN": mmdbtype.String(info.Country.Names["zh-CN"]),
+							"de":    mmdbtype.String(info.Country.Names.German),
+							"en":    mmdbtype.String(info.Country.Names.English),
+							"es":    mmdbtype.String(info.Country.Names.Spanish),
+							"fr":    mmdbtype.String(info.Country.Names.French),
+							"ja":    mmdbtype.String(info.Country.Names.Japanese),
+							"pt-BR": mmdbtype.String(info.Country.Names.BrazilianPortuguese),
+							"ru":    mmdbtype.String(info.Country.Names.Russian),
+							"zh-CN": mmdbtype.String(info.Country.Names.SimplifiedChinese),
 						},
 						"iso_code":             mmdbtype.String(entry.GetName()),
 						"geoname_id":           mmdbtype.Uint32(info.Country.GeoNameID),
@@ -271,7 +285,7 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 			}
 
 		case TypeDBIPCountryMMDBOut:
-			info, found := extraInfo[entry.GetName()].(geoip2.Country)
+			info, found := extraInfo[entry.GetName()].(dbipCountry)
 			if !found {
 				log.Printf("⚠️ [type %s | action %s] not found extra info for list %s\n", g.Type, g.Action, entry.GetName())
 
@@ -284,32 +298,32 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 				record = mmdbtype.Map{
 					"continent": mmdbtype.Map{
 						"names": mmdbtype.Map{
-							"de":    mmdbtype.String(info.Continent.Names["de"]),
-							"en":    mmdbtype.String(info.Continent.Names["en"]),
-							"es":    mmdbtype.String(info.Continent.Names["es"]),
-							"fa":    mmdbtype.String(info.Continent.Names["fa"]),
-							"fr":    mmdbtype.String(info.Continent.Names["fr"]),
-							"ja":    mmdbtype.String(info.Continent.Names["ja"]),
-							"ko":    mmdbtype.String(info.Continent.Names["ko"]),
-							"pt-BR": mmdbtype.String(info.Continent.Names["pt-BR"]),
-							"ru":    mmdbtype.String(info.Continent.Names["ru"]),
-							"zh-CN": mmdbtype.String(info.Continent.Names["zh-CN"]),
+							"de":    mmdbtype.String(info.Continent.Names.German),
+							"en":    mmdbtype.String(info.Continent.Names.English),
+							"es":    mmdbtype.String(info.Continent.Names.Spanish),
+							"fa":    mmdbtype.String(info.Continent.Names.Persian),
+							"fr":    mmdbtype.String(info.Continent.Names.French),
+							"ja":    mmdbtype.String(info.Continent.Names.Japanese),
+							"ko":    mmdbtype.String(info.Continent.Names.Korean),
+							"pt-BR": mmdbtype.String(info.Continent.Names.BrazilianPortuguese),
+							"ru":    mmdbtype.String(info.Continent.Names.Russian),
+							"zh-CN": mmdbtype.String(info.Continent.Names.SimplifiedChinese),
 						},
 						"code":       mmdbtype.String(info.Continent.Code),
 						"geoname_id": mmdbtype.Uint32(info.Continent.GeoNameID),
 					},
 					"country": mmdbtype.Map{
 						"names": mmdbtype.Map{
-							"de":    mmdbtype.String(info.Country.Names["de"]),
-							"en":    mmdbtype.String(info.Country.Names["en"]),
-							"es":    mmdbtype.String(info.Country.Names["es"]),
-							"fa":    mmdbtype.String(info.Country.Names["fa"]),
-							"fr":    mmdbtype.String(info.Country.Names["fr"]),
-							"ja":    mmdbtype.String(info.Country.Names["ja"]),
-							"ko":    mmdbtype.String(info.Country.Names["ko"]),
-							"pt-BR": mmdbtype.String(info.Country.Names["pt-BR"]),
-							"ru":    mmdbtype.String(info.Country.Names["ru"]),
-							"zh-CN": mmdbtype.String(info.Country.Names["zh-CN"]),
+							"de":    mmdbtype.String(info.Country.Names.German),
+							"en":    mmdbtype.String(info.Country.Names.English),
+							"es":    mmdbtype.String(info.Country.Names.Spanish),
+							"fa":    mmdbtype.String(info.Country.Names.Persian),
+							"fr":    mmdbtype.String(info.Country.Names.French),
+							"ja":    mmdbtype.String(info.Country.Names.Japanese),
+							"ko":    mmdbtype.String(info.Country.Names.Korean),
+							"pt-BR": mmdbtype.String(info.Country.Names.BrazilianPortuguese),
+							"ru":    mmdbtype.String(info.Country.Names.Russian),
+							"zh-CN": mmdbtype.String(info.Country.Names.SimplifiedChinese),
 						},
 						"iso_code":             mmdbtype.String(entry.GetName()),
 						"geoname_id":           mmdbtype.Uint32(info.Country.GeoNameID),
@@ -320,16 +334,16 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 				record = mmdbtype.Map{
 					"country": mmdbtype.Map{
 						"names": mmdbtype.Map{
-							"de":    mmdbtype.String(info.Country.Names["de"]),
-							"en":    mmdbtype.String(info.Country.Names["en"]),
-							"es":    mmdbtype.String(info.Country.Names["es"]),
-							"fa":    mmdbtype.String(info.Country.Names["fa"]),
-							"fr":    mmdbtype.String(info.Country.Names["fr"]),
-							"ja":    mmdbtype.String(info.Country.Names["ja"]),
-							"ko":    mmdbtype.String(info.Country.Names["ko"]),
-							"pt-BR": mmdbtype.String(info.Country.Names["pt-BR"]),
-							"ru":    mmdbtype.String(info.Country.Names["ru"]),
-							"zh-CN": mmdbtype.String(info.Country.Names["zh-CN"]),
+							"de":    mmdbtype.String(info.Country.Names.German),
+							"en":    mmdbtype.String(info.Country.Names.English),
+							"es":    mmdbtype.String(info.Country.Names.Spanish),
+							"fa":    mmdbtype.String(info.Country.Names.Persian),
+							"fr":    mmdbtype.String(info.Country.Names.French),
+							"ja":    mmdbtype.String(info.Country.Names.Japanese),
+							"ko":    mmdbtype.String(info.Country.Names.Korean),
+							"pt-BR": mmdbtype.String(info.Country.Names.BrazilianPortuguese),
+							"ru":    mmdbtype.String(info.Country.Names.Russian),
+							"zh-CN": mmdbtype.String(info.Country.Names.SimplifiedChinese),
 						},
 						"iso_code":             mmdbtype.String(entry.GetName()),
 						"geoname_id":           mmdbtype.Uint32(info.Country.GeoNameID),
@@ -363,12 +377,8 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 		}
 	}
 
-	for _, cidr := range entryCidr {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			return err
-		}
-		if err := writer.Insert(network, record); err != nil {
+	for _, prefix := range entryCidr {
+		if err := writer.Insert(netipx.PrefixIPNet(prefix), record); err != nil {
 			return err
 		}
 	}
@@ -376,7 +386,7 @@ func (g *GeoLite2CountryMMDBOut) marshalData(writer *mmdbwriter.Tree, entry *lib
 	return nil
 }
 
-func (g *GeoLite2CountryMMDBOut) writeFile(filename string, writer *mmdbwriter.Tree) error {
+func (g *geolite2_country_mmdb_out) writeFile(filename string, writer *mmdbwriter.Tree) error {
 	if err := os.MkdirAll(g.OutputDir, 0755); err != nil {
 		return err
 	}
@@ -385,6 +395,7 @@ func (g *GeoLite2CountryMMDBOut) writeFile(filename string, writer *mmdbwriter.T
 	if err != nil {
 		return err
 	}
+	defer f.Close()
 
 	_, err = writer.WriteTo(f)
 	if err != nil {
